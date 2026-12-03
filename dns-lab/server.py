@@ -14,6 +14,7 @@ import socketserver
 import struct
 from threading import Event, Lock, Thread
 import time
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, build_opener
 
 from dnslib import A, CLASS, QTYPE, RCODE, DNSBuffer, DNSError, DNSHeader, DNSQuestion, DNSRecord, RR
@@ -288,6 +289,9 @@ def monitor(state, stop):
             opener = build_opener(ProxyHandler({}))
             with opener.open(f"http://{ip}:{port}/health", timeout=PROBE_TIMEOUT) as reply:
                 healthy = reply.status == 200
+        except HTTPError as error:
+            error.close()
+            healthy = False
         except OSError:
             healthy = False
         state.record(index, healthy, round((time.monotonic() - begin) * 1000, 1))
