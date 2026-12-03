@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>DNS Lab — Team 12</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+  <a href="/" class="brand"><span aria-hidden="true">◈</span> DNS Lab</a>
+  <span id="connection" class="pill" role="status">Connecting</span>
+</header>
+<section class="hero" aria-labelledby="title">
+  <div class="orbit" aria-hidden="true"></div>
+  <p class="eyebrow">COMPUTER NETWORKS · TEAM 12</p>
+  <h1 id="title">DNS load distribution<span> &amp; availability</span></h1>
+  <p class="intro">Watch round robin distribute DNS answers across healthy servers. Pause an origin, see it leave rotation, then bring it back.</p>
+  <dl class="metrics">
+    <div><dt>Healthy origins</dt><dd id="healthy">—</dd></div>
+    <div><dt>DNS A queries</dt><dd id="queries">—</dd></div>
+    <div><dt>Record TTL</dt><dd id="ttl">—</dd></div>
+    <div><dt>Health probe interval</dt><dd id="probe">—</dd></div>
+  </dl>
+</section>
+<section aria-labelledby="origin-title">
+  <div class="section-head"><h2 id="origin-title">Origin pool</h2><span id="updated">Waiting for first refresh</span></div>
+  <div class="pool" id="pool"></div>
+</section>
+<div class="lower">
+<section class="panel" aria-labelledby="lookup-title">
+  <h2 id="lookup-title">DNS lookup</h2>
+  <p>Ask the local DNS listener for the next A record.</p>
+  <div class="lookup"><code id="domain">service.test</code><span>IN A</span></div>
+  <div class="buttons"><button id="udp" data-action="/api/query/udp" disabled>Query UDP</button><button id="tcp" data-action="/api/query/tcp" disabled>Query TCP</button></div>
+  <pre id="answer" aria-live="polite">Run a lookup to see its result.</pre>
+  <ol id="lookups" class="event-list" aria-label="Recent DNS lookups"></ol>
+  <p class="note">One DNS answer can be cached and reused. Answer counts measure DNS selections, independent of HTTP request counts.</p>
+</section>
+<section class="panel" aria-labelledby="events-title">
+  <h2 id="events-title">Health transitions</h2>
+  <p>Two matching probes confirm a change in availability.</p>
+  <ol id="events" class="event-list"><li>Waiting for probes.</li></ol>
+</section>
+</div>
+<p id="action-status" role="status" class="feedback"></p>
+<footer>Dashboard refreshes every 3 seconds while visible · Local loopback lab</footer>
+</main>
+</body>
+</html>
