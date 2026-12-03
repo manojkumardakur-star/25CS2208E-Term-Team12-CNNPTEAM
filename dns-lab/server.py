@@ -5,7 +5,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
@@ -16,6 +15,10 @@ import struct
 from threading import Event, Lock, Thread
 import time
 from urllib.request import ProxyHandler, build_opener
+
+from dnslib import A, CLASS, QTYPE, RCODE, DNSBuffer, DNSError, DNSHeader, DNSQuestion, DNSRecord, RR
+from flask import Flask, Response, request
+from werkzeug.serving import WSGIRequestHandler, make_server
 
 HOST = "127.0.0.1"
 NAME = "service.test"
@@ -93,51 +96,38 @@ class State:
 def dns_reply(packet, state):
     if len(packet) < 12:
         return b""
-    ident, flags, qd, an, ns, _ = struct.unpack_from("!6H", packet)
-    if flags & 0x8000:
+    header = DNSHeader.parse(DNSBuffer(packet))
+    if header.qr:
         return b""
-    opcode = flags & 0x7800
 
-    def reply(code, question=b"", answer=b"", authoritative=False):
-        response_flags = 0x8000 | opcode | (flags & 0x0100) | code
-        if authoritative:
-            response_flags |= 0x0400
-        return struct.pack("!6H", ident, response_flags, bool(question), bool(answer), 0, 0) + question + answer
+    def reply(code, question=None, authoritative=False, ip=None):
+        result = DNSRecord(DNSHeader(id=header.id, qr=1, opcode=header.opcode,
+                                     rd=header.rd, ra=0, aa=int(authoritative), rcode=code))
+        if question is not None:
+            result.add_question(question)
+        if ip is not None:
+            result.add_answer(RR(question.qname, QTYPE.A, CLASS.IN, TTL, A(ip)))
+        return result.pack()
 
-    if opcode:
-        return reply(4)
-    if qd != 1 or an or ns:
-        return reply(1)
-    pos = 12
-    labels = []
+    if header.opcode:
+        return reply(RCODE.NOTIMP)
+    if header.q != 1 or header.a or header.auth:
+        return reply(RCODE.FORMERR)
     try:
-        while True:
-            length = packet[pos]
-            pos += 1
-            if length == 0:
-                break
-            # This lab accepts a standard, uncompressed single question.
-            if length > 63 or pos + length >= len(packet) or pos + length > 266:
-                return reply(1)
-            labels.append(packet[pos:pos + length].decode("ascii"))
-            pos += length
-        if pos > 267:
-            return reply(1)
-        kind, klass = struct.unpack_from("!HH", packet, pos)
-    except (IndexError, UnicodeError, struct.error):
-        return reply(1)
-    question = packet[12:pos + 4]
-    if klass != 1 or [label.lower() for label in labels[-1:]] != ["test"]:
-        return reply(5, question)
-    if ".".join(labels).lower() != NAME:
-        return reply(3, question, authoritative=True)
-    if kind != 1:
-        return reply(0, question, authoritative=True)
+        question = DNSRecord.parse(packet).q
+    except DNSError:
+        return reply(RCODE.FORMERR)
+    labels = tuple(label.lower() for label in question.qname.label)
+    if question.qclass != CLASS.IN or labels[-1:] != (b"test",):
+        return reply(RCODE.REFUSED, question)
+    if labels != tuple(label.encode("ascii") for label in NAME.split(".")):
+        return reply(RCODE.NXDOMAIN, question, authoritative=True)
+    if question.qtype != QTYPE.A:
+        return reply(RCODE.NOERROR, question, authoritative=True)
     ip = state.choose()
     if not ip:
-        return reply(2, question)
-    answer = struct.pack("!HHHIH", 0xC00C, 1, 1, TTL, 4) + socket.inet_aton(ip)
-    return reply(0, question, answer, authoritative=True)
+        return reply(RCODE.SERVFAIL, question)
+    return reply(RCODE.NOERROR, question, authoritative=True, ip=ip)
 
 
 class UDP(socketserver.BaseRequestHandler):
@@ -178,9 +168,9 @@ def query(port, name=NAME, kind=1, tcp=False):
     labels = [part.encode("ascii") for part in name.rstrip(".").split(".")]
     if any(not 1 <= len(label) <= 63 for label in labels):
         raise ValueError("Invalid DNS label length")
-    question = b"".join(bytes([len(label)]) + label for label in labels) + b"\0" + struct.pack("!HH", kind, 1)
     ident = int.from_bytes(os.urandom(2), "big")
-    packet = struct.pack("!6H", ident, 0x0100, 1, 0, 0, 0) + question
+    question = DNSQuestion(name, kind, CLASS.IN)
+    packet = DNSRecord(DNSHeader(id=ident, rd=1), q=question).pack()
     if tcp:
         with socket.create_connection((HOST, port), timeout=2) as sock, sock.makefile("rb") as reader:
             sock.sendall(struct.pack("!H", len(packet)) + packet)
@@ -192,105 +182,102 @@ def query(port, name=NAME, kind=1, tcp=False):
             sock.connect((HOST, port))
             sock.send(packet)
             response = sock.recv(512)
-    response_id, flags, qd, answers, _, _ = struct.unpack_from("!6H", response)
-    if response_id != ident or flags & 0x8000 == 0 or qd != 1:
+    reply = DNSRecord.parse(response)
+    if (reply.header.id != ident or not reply.header.qr or len(reply.questions) != 1
+            or reply.q != question):
         raise ValueError("Mismatched DNS response")
+    code = reply.header.rcode
     result = dict(name=name, transport="TCP" if tcp else "UDP",
-                  rcode={0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}.get(flags & 15, flags & 15),
+                  rcode={0: "NOERROR", 2: "SERVFAIL", 3: "NXDOMAIN", 5: "REFUSED"}.get(code, code),
                   ip=None, ttl=None)
-    if answers:
-        _, rrtype, rrclass, ttl, size = struct.unpack_from("!HHHIH", response, 12 + len(question))
-        if answers != 1 or (rrtype, rrclass, size) != (1, 1, 4):
+    if reply.rr:
+        answer = reply.rr[0]
+        if len(reply.rr) != 1 or (answer.rtype, answer.rclass) != (QTYPE.A, CLASS.IN):
             raise ValueError("Unexpected answer")
-        result.update(ip=socket.inet_ntoa(response[-4:]), ttl=ttl)
+        result.update(ip=str(answer.rdata), ttl=answer.ttl)
     return result
 
 
-class Handler(BaseHTTPRequestHandler):
+class QuietHTTPHandler(WSGIRequestHandler):
     def setup(self):
         self.request.settimeout(4)
         super().setup()
 
-    def log_message(self, *_):
+    def log(self, *_):
         pass
 
-    def send(self, status, mime, data, retry=0):
-        self.send_response(status)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
-        if retry:
-            self.send_header("Retry-After", str(retry))
-        self.end_headers()
-        self.wfile.write(data)
 
-    def json(self, status, data, retry=0):
-        self.send(status, "application/json", json.dumps(data).encode(), retry)
+def create_http_app(state, origin_index=None, dns_port=None):
+    app = Flask(__name__, static_folder=None)
 
-    def allowed(self, action=False):
-        retry = self.server.state.retry_after(action)
-        if retry:
-            self.json(429, {"error": "Rate limit reached"}, retry)
-        return not retry
+    @app.after_request
+    def response_headers(response):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+        return response
 
+    @app.errorhandler(404)
+    def unknown_route(_error):
+        return {"error": "Unknown route"}, 404
 
-class Origin(Handler):
-    def do_GET(self):
-        if self.path not in ("/", "/health"):
-            self.json(404, {"error": "Unknown route"})
-            return
-        with self.server.state.lock:
-            node = self.server.state.nodes[self.server.index]
-            ready = node["enabled"]
-        self.json(200 if ready else 503, {"origin": self.server.index + 1, "ready": ready})
+    if origin_index is not None:
+        @app.get("/")
+        @app.get("/health")
+        def health():
+            with state.lock:
+                ready = state.nodes[origin_index]["enabled"]
+            return {"origin": origin_index + 1, "ready": ready}, 200 if ready else 503
 
+        return app
 
-class Dashboard(Handler):
-    def valid_host(self):
-        if self.headers.get("Host") == self.server.authority:
-            return True
-        self.json(403, {"error": "Use the dashboard's 127.0.0.1 URL"})
-        return False
+    @app.before_request
+    def dashboard_access():
+        authority = app.config["LAB_AUTHORITY"]
+        if request.headers.get("Host") != authority:
+            return {"error": "Use the dashboard's 127.0.0.1 URL"}, 403
+        if request.method == "POST":
+            if (request.headers.get("Origin") != "http://" + authority or
+                    request.headers.get("X-DNS-Lab") != "dashboard"):
+                return {"error": "Local dashboard actions only"}, 403
+        if request.method == "POST" or request.path == "/api/status":
+            retry = state.retry_after(request.method == "POST")
+            if retry:
+                return {"error": "Rate limit reached"}, 429, {"Retry-After": str(retry)}
 
-    def do_GET(self):
-        if not self.valid_host():
-            return
-        if self.path == "/api/status":
-            if self.allowed():
-                self.json(200, self.server.state.snapshot())
-            return
-        files = {"/": ("index.html", "text/html"), "/app.css": ("app.css", "text/css"),
-                 "/app.js": ("app.js", "text/javascript")}
-        if self.path in files:
-            name, mime = files[self.path]
-            self.send(200, mime + "; charset=utf-8", (WEB / name).read_bytes())
-        else:
-            self.json(404, {"error": "Unknown route"})
+    @app.get("/")
+    @app.get("/app.css")
+    @app.get("/app.js")
+    def dashboard_file():
+        name, mime = {
+            "/": ("index.html", "text/html"),
+            "/app.css": ("app.css", "text/css"),
+            "/app.js": ("app.js", "text/javascript"),
+        }[request.path]
+        return Response((WEB / name).read_bytes(), content_type=mime + "; charset=utf-8")
 
-    def do_POST(self):
-        if not self.valid_host():
-            return
-        if (self.headers.get("Origin") != "http://" + self.server.authority or
-                self.headers.get("X-DNS-Lab") != "dashboard"):
-            self.json(403, {"error": "Local dashboard actions only"})
-            return
-        if not self.allowed(action=True):
-            return
-        if self.path in ("/api/query/udp", "/api/query/tcp"):
-            try:
-                self.json(200, query(self.server.dns_port, tcp=self.path.endswith("tcp")))
-            except (OSError, ValueError, struct.error):
-                self.json(502, {"error": "DNS listener did not return a usable response"})
-            return
-        parts = self.path.split("/")
-        if len(parts) == 5 and parts[1:3] == ["api", "origins"] and parts[3] in ("1", "2", "3") and parts[4] in ("pause", "restore"):
-            with self.server.state.lock:
-                self.server.state.nodes[int(parts[3]) - 1]["enabled"] = parts[4] == "restore"
-            self.json(202, {"message": "Origin updated. Waiting for two matching probes."})
-            return
-        self.json(404, {"error": "Unknown route"})
+    @app.get("/api/status")
+    def status():
+        return state.snapshot()
+
+    @app.post("/api/query/<transport>")
+    def lookup(transport):
+        if transport not in ("udp", "tcp"):
+            return {"error": "Unknown route"}, 404
+        try:
+            return query(dns_port, tcp=transport == "tcp")
+        except (OSError, ValueError, struct.error, DNSError):
+            return {"error": "DNS listener did not return a usable response"}, 502
+
+    @app.post("/api/origins/<node>/<action>")
+    def update_origin(node, action):
+        if node not in ("1", "2", "3") or action not in ("pause", "restore"):
+            return {"error": "Unknown route"}, 404
+        with state.lock:
+            state.nodes[int(node) - 1]["enabled"] = action == "restore"
+        return {"message": "Origin updated. Waiting for two matching probes."}, 202
+
+    return app
 
 
 def monitor(state, stop):
@@ -319,8 +306,6 @@ class Lab:
     def __enter__(self):
         web_port, dns_port, origin_port = self.ports
         with ExitStack() as stack:
-            origins = [stack.enter_context(ThreadingHTTPServer((ip, origin_port), Origin)) for ip in IPS]
-            self.dashboard = stack.enter_context(ThreadingHTTPServer((HOST, web_port), Dashboard))
             attempts = 32 if dns_port == 0 else 1
             for attempt in range(attempts):
                 with ExitStack() as listeners:
@@ -338,14 +323,21 @@ class Lab:
                         continue
                     stack.enter_context(listeners.pop_all())
                     break
-            self.state = State([server.server_address for server in origins])
+            self.state = State([])
+            origins = []
+            for index, ip in enumerate(IPS):
+                app = create_http_app(self.state, origin_index=index)
+                origin = make_server(ip, origin_port, app, threaded=True, request_handler=QuietHTTPHandler)
+                origins.append(stack.enter_context(origin))
+            self.state.origins = [server.server_address for server in origins]
+
+            dashboard_app = create_http_app(self.state, dns_port=self.dns_port)
+            self.dashboard = stack.enter_context(make_server(
+                HOST, web_port, dashboard_app, threaded=True, request_handler=QuietHTTPHandler))
             self.web_port = self.dashboard.server_address[1]
-            self.dashboard.authority = f"{HOST}:{self.web_port}"
-            self.dashboard.dns_port = self.dns_port
-            for index, server in enumerate(origins):
-                server.index = index
+            dashboard_app.config["LAB_AUTHORITY"] = f"{HOST}:{self.web_port}"
+            tcp.state = udp.state = self.state
             for server in [*origins, self.dashboard, tcp, udp]:
-                server.state = self.state
                 thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
                 thread.start()
                 stack.callback(server.shutdown)

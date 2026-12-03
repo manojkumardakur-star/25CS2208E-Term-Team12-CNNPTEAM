@@ -6,7 +6,7 @@ Computer Networks · Team 12 · Local demonstration
 
 With one backend, an outage affects all new lookups. This lab publishes one IPv4 address per DNS query and rotates across origins that pass an HTTP health check. If an origin fails consecutive checks it is dropped from new DNS answers. It rejoins after consecutive successes. The dashboard exposes DNS answers, origin availability, probe timings and state changes.
 
-The project uses Python 3.10+ standard library, HTML, CSS, JavaScript, PowerShell and GitHub Actions. The backend uses separate loopback HTTP origin listeners, a small DNS service over UDP and TCP, a monitor, and an HTTP dashboard. No accounts, packages, databases or DNS changes are required to run it.
+The project uses Python 3.10+, dnslib, Flask, HTML, CSS, JavaScript, PowerShell and GitHub Actions. dnslib decodes and constructs DNS packets. Python sockets carry those packets over UDP and TCP. Flask serves the three HTTP origins, the dashboard and its API. A separate monitor probes each Flask origin using HTTP.
 
 ## Quick start in Windows PowerShell
 
@@ -14,20 +14,23 @@ From the Git repository root:
 
 ```powershell
 Set-Location dns-lab
-py -3 server.py
+py -3 -m venv .venv
+& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+& .\.venv\Scripts\python.exe server.py
 ```
 
-Open [the dashboard](http://127.0.0.1:8080/), wait for three green origins, and use **Query UDP** and **Query TCP**. Leave the service running. To use another terminal to send direct DNS packets:
+If you already ran the upgrade script, use the start command it printed. On Linux or macOS, use `python3 -m venv .venv` and `.venv/bin/python` for the remaining Python commands.
+
+Open [the dashboard](http://127.0.0.1:8080/), wait for three green origins, then use **Query UDP** and **Query TCP**. Leave the service running. From the `dns-lab` directory in another PowerShell session:
 
 ```powershell
-Set-Location dns-lab
-py -3 server.py --query
-py -3 server.py --query --tcp
-py -3 server.py --query --name absent.test
+& .\.venv\Scripts\python.exe server.py --query
+& .\.venv\Scripts\python.exe server.py --query --tcp
+& .\.venv\Scripts\python.exe server.py --query --name absent.test
 nslookup -port=5053 -type=A service.test 127.0.0.1
 ```
 
-Use `python` if your Windows Python installation has no `py` launcher. On Linux or macOS use `python3`. The host must support binding three distinct loopback addresses. The integration test checks those binds before the installer pushes. Port overrides are available, for example `py -3 server.py --web 8180 --dns 5153 --origin 8190`. Supply the changed DNS port to the query command with `--dns 5153`. Press Ctrl+C to stop. The operating system DNS configuration stays untouched.
+Port overrides are available. For example, start with `& .\.venv\Scripts\python.exe server.py --web 8180 --dns 5153 --origin 8190` and pass `--dns 5153` to manual query commands. All services bind to loopback addresses. The host must support binding three distinct loopback addresses. Press Ctrl+C to stop.
 
 ## Review demonstration
 
@@ -69,7 +72,7 @@ flowchart TB
 ## Tests
 
 ```powershell
-py -3 -m unittest discover -s tests -v
+& .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 The test allocates ephemeral ports and checks HTTP origins, DNS over UDP and TCP, round robin, TTL, A/AAAA behavior, malformed input, health transitions, all-down behavior, recovery, dashboard assets, action origin checks and both HTTP rate limits. GitHub Actions runs it on Windows and Linux. If local listeners cannot bind, check whether loopback aliases are supported, and inspect the error for address or port conflicts.
@@ -87,7 +90,8 @@ The test allocates ephemeral ports and checks HTTP origins, DNS over UDP and TCP
 ```text
 .github/workflows/dns-lab.yml   Windows and Linux integration tests
 dns-lab/README.md               Setup, architecture and review guide
-dns-lab/server.py               DNS listeners, origins, monitoring and dashboard API
+dns-lab/server.py               DNS listeners, Flask apps, and health monitor
+dns-lab/requirements.txt        Python dependencies
 dns-lab/web/                    Dashboard HTML, CSS and JavaScript
 dns-lab/tests/test_lab.py        End-to-end network and API tests
 ```
